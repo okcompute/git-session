@@ -464,10 +464,12 @@ pub fn parseBlockOwner(allocator: std.mem.Allocator, json: []const u8) !?[]u8 {
 /// client actions; CLI clients and dropped connections cannot).
 pub fn isConnectedApp(allocator: std.mem.Allocator, json: []const u8, client_id: []const u8) !bool {
     const Wire = struct {
+        // Every field but the ID is optional: internal connections leave
+        // `info` out, and one odd entry must not hide a healthy owner.
         clients: []const struct {
             client_id: []const u8,
-            info: struct { kind: ?[]const u8 = null } = .{},
-            connection_state: []const u8 = "",
+            info: ?struct { kind: ?[]const u8 = null } = null,
+            connection_state: ?[]const u8 = null,
         } = &.{},
     };
     const parsed = std.json.parseFromSlice(Wire, allocator, json, .{ .ignore_unknown_fields = true }) catch
@@ -475,8 +477,10 @@ pub fn isConnectedApp(allocator: std.mem.Allocator, json: []const u8, client_id:
     defer parsed.deinit();
     for (parsed.value.clients) |c| {
         if (!std.mem.eql(u8, c.client_id, client_id)) continue;
-        const kind = c.info.kind orelse return false;
-        return std.mem.eql(u8, kind, "app") and std.mem.eql(u8, c.connection_state, "connected");
+        const info = c.info orelse return false;
+        const kind = info.kind orelse return false;
+        const state = c.connection_state orelse return false;
+        return std.mem.eql(u8, kind, "app") and std.mem.eql(u8, state, "connected");
     }
     return false;
 }
@@ -1473,13 +1477,17 @@ test "isConnectedApp accepts only connected app clients" {
         \\  {"client_id":"client:app","info":{"kind":"app","label":"mac"},"connection_state":"connected"},
         \\  {"client_id":"client:cli","info":{"kind":"cli"},"connection_state":"connected"},
         \\  {"client_id":"client:lost","info":{"kind":"app"},"connection_state":"lost"},
-        \\  {"client_id":"client:anon","info":{"kind":null},"connection_state":"connected"}
+        \\  {"client_id":"client:anon","info":{"kind":null},"connection_state":"connected"},
+        \\  {"client_id":"client:internal","connection_state":"connected"},
+        \\  {"client_id":"client:null-info","info":null,"connection_state":null}
         \\]}
     ;
     try testing.expect(try isConnectedApp(testing.allocator, json, "client:app"));
     try testing.expect(!try isConnectedApp(testing.allocator, json, "client:cli"));
     try testing.expect(!try isConnectedApp(testing.allocator, json, "client:lost"));
     try testing.expect(!try isConnectedApp(testing.allocator, json, "client:anon"));
+    try testing.expect(!try isConnectedApp(testing.allocator, json, "client:internal"));
+    try testing.expect(!try isConnectedApp(testing.allocator, json, "client:null-info"));
     try testing.expect(!try isConnectedApp(testing.allocator, json, "client:missing"));
     try testing.expectError(error.UnexpectedRexOutput, isConnectedApp(testing.allocator, "nope", "client:app"));
 }
