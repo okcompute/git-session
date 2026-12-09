@@ -171,11 +171,13 @@ pub const Mux = union(Kind) {
     }
 
     /// tmux: attaches, or switches the client when already inside tmux.
-    /// Rex: asks the Rex app to show the session.
-    pub fn attachOrSwitch(self: Mux, allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8) !void {
+    /// Rex: asks the Rex app to show the session. When the app refuses,
+    /// `failure_reason` (if given) receives rex's message, owned by the
+    /// caller. tmux never sets it.
+    pub fn attachOrSwitch(self: Mux, allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, name: []const u8, failure_reason: ?*?[]u8) !void {
         return switch (self) {
             .tmux => tmux.tmuxAttachOrSwitch(allocator, io, env, name),
-            .rex => |r| r.attachOrSwitch(allocator, io, name),
+            .rex => |r| r.attachOrSwitch(allocator, io, env, name, failure_reason),
         };
     }
 

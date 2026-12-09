@@ -59,6 +59,10 @@ const fallback_shell = "/bin/sh";
 /// Environment variable Rex sets in every terminal to that terminal's block ID.
 pub const block_env_var = "REX_BLOCK";
 
+/// Environment variable rex reads as the default client for client actions
+/// (the same as `-C`).
+const client_env_var = "REX_CLIENT";
+
 pub const server_not_running_message =
     "Error: the Rex server is not running. Open the Rex app and try again.\n";
 
@@ -268,17 +272,50 @@ fn buildBlockSendTextArgs(allocator: std.mem.Allocator, bin: []const u8, block_i
     return allocator.dupe([]const u8, &.{ bin, no_autostart, "send", "-b", block_id, "--", text });
 }
 
-/// `rex do session.select session_id=<id>`: asks the Rex app ("Go to
-/// Session") to show a session. `session_id_arg` must be of the form
-/// "session_id=<full id>". The app only accepts actions from the CLI when
+/// `rex block inspect <block> --json`: describes a block, including the
+/// client that owns it.
+fn buildInspectBlockArgs(allocator: std.mem.Allocator, bin: []const u8, block_id: []const u8) ![]const []const u8 {
+    return allocator.dupe([]const u8, &.{ bin, no_autostart, "block", "inspect", block_id, "--json" });
+}
+
+/// `rex [-C <client>] do <action> [args...]`: performs a client action.
+/// Without `client`, rex picks the app itself (REX_CLIENT, or the only
+/// connected app).
+fn buildClientActionArgs(allocator: std.mem.Allocator, bin: []const u8, client: ?[]const u8, action_and_args: []const []const u8) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(allocator);
+    try list.appendSlice(allocator, &.{ bin, no_autostart });
+    if (client) |c| try list.appendSlice(allocator, &.{ "-C", c });
+    try list.append(allocator, "do");
+    try list.appendSlice(allocator, action_and_args);
+    return list.toOwnedSlice(allocator);
+}
+
+/// `rex window ls -s <id> --json`: lists a session's windows and its
+/// active window.
+fn buildListWindowsArgs(allocator: std.mem.Allocator, bin: []const u8, session_id: []const u8) ![]const []const u8 {
+    return allocator.dupe([]const u8, &.{ bin, no_autostart, "window", "ls", "-s", session_id, "--json" });
+}
+
+/// `rex do session.select session_id=<id> [window_id=<id>]`: asks the Rex
+/// app ("Go to Session") to show a session. `session_id_arg` /
+/// `window_id_arg` must be of the form "session_id=<full id>" /
+/// "window_id=<full id>". The app only accepts actions from the CLI when
 /// Remote Control is turned on in its settings.
-fn buildSelectSessionArgs(allocator: std.mem.Allocator, bin: []const u8, session_id_arg: []const u8) ![]const []const u8 {
-    return allocator.dupe([]const u8, &.{ bin, no_autostart, "do", "session.select", session_id_arg });
+fn buildSelectSessionArgs(
+    allocator: std.mem.Allocator,
+    bin: []const u8,
+    client: ?[]const u8,
+    session_id_arg: []const u8,
+    window_id_arg: ?[]const u8,
+) ![]const []const u8 {
+    if (window_id_arg) |w| return buildClientActionArgs(allocator, bin, client, &.{ "session.select", session_id_arg, w });
+    return buildClientActionArgs(allocator, bin, client, &.{ "session.select", session_id_arg });
 }
 
 /// `rex do session.next`: asks the Rex app to show the next session.
-fn buildNextSessionArgs(allocator: std.mem.Allocator, bin: []const u8) ![]const []const u8 {
-    return allocator.dupe([]const u8, &.{ bin, no_autostart, "do", "session.next" });
+fn buildNextSessionArgs(allocator: std.mem.Allocator, bin: []const u8, client: ?[]const u8) ![]const []const u8 {
+    return buildClientActionArgs(allocator, bin, client, &.{"session.next"});
 }
 
 // ===========================================================================
@@ -400,6 +437,39 @@ pub fn parseBlockIds(allocator: std.mem.Allocator, json: []const u8) ![][]u8 {
         try list.append(allocator, id);
     }
     return list.toOwnedSlice(allocator);
+}
+
+/// Parses `rex block inspect --json` output and returns the ID of the
+/// client that owns the block, or `null` when it has none (older servers
+/// leave the field out). The caller owns the result.
+pub fn parseBlockOwner(allocator: std.mem.Allocator, json: []const u8) !?[]u8 {
+    const Wire = struct {
+        block: struct { owner: ?[]const u8 = null },
+    };
+    const parsed = std.json.parseFromSlice(Wire, allocator, json, .{ .ignore_unknown_fields = true }) catch
+        return error.UnexpectedRexOutput;
+    defer parsed.deinit();
+    const owner = parsed.value.block.owner orelse return null;
+    if (owner.len == 0) return null;
+    return try allocator.dupe(u8, owner);
+}
+
+/// Parses `rex window ls --json` output and returns the session's active
+/// window, else its first window, or `null` when it has no windows. The
+/// caller owns the result.
+pub fn parseActiveWindowId(allocator: std.mem.Allocator, json: []const u8) !?[]u8 {
+    const Wire = struct {
+        active_window_id: ?[]const u8 = null,
+        windows: []const struct { window_id: []const u8 } = &.{},
+    };
+    const parsed = std.json.parseFromSlice(Wire, allocator, json, .{ .ignore_unknown_fields = true }) catch
+        return error.UnexpectedRexOutput;
+    defer parsed.deinit();
+    if (parsed.value.active_window_id) |id| {
+        if (id.len > 0) return try allocator.dupe(u8, id);
+    }
+    if (parsed.value.windows.len == 0) return null;
+    return try allocator.dupe(u8, parsed.value.windows[0].window_id);
 }
 
 /// Frees a slice of owned strings and the slice itself.
@@ -618,11 +688,55 @@ pub const Rex = struct {
         try checkResult(io, r, "kill");
     }
 
+    /// Returns the client that client actions should target: the app that
+    /// owns the terminal git-session runs in (REX_BLOCK). With the Mac app
+    /// and a phone both connected, that is the device the user is typing
+    /// on; without `-C`, rex refuses to pick between several apps.
+    ///
+    /// Returns `null`, letting rex choose, when REX_CLIENT is set (rex
+    /// honours it), outside a Rex terminal, or when the owner cannot be
+    /// read. The caller owns the result.
+    fn actionClient(self: Rex, allocator: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) ?[]u8 {
+        if (env.get(client_env_var)) |v| {
+            if (v.len > 0) return null;
+        }
+        const block = currentBlock(env) orelse return null;
+        const argv = buildInspectBlockArgs(allocator, self.bin, block) catch return null;
+        defer allocator.free(argv);
+        const r = self.run(allocator, io, argv) catch return null;
+        defer process.freeExecResult(allocator, r);
+        if (!r.exited_ok) return null;
+        return parseBlockOwner(allocator, r.stdout_data) catch null;
+    }
+
+    /// Returns the window to show for session `session_id` (see
+    /// `parseActiveWindowId`), or `null` on any error. The caller owns the
+    /// result.
+    fn windowToShow(self: Rex, allocator: std.mem.Allocator, io: std.Io, session_id: []const u8) ?[]u8 {
+        const argv = buildListWindowsArgs(allocator, self.bin, session_id) catch return null;
+        defer allocator.free(argv);
+        const r = self.run(allocator, io, argv) catch return null;
+        defer process.freeExecResult(allocator, r);
+        if (!r.exited_ok) return null;
+        return parseActiveWindowId(allocator, r.stdout_data) catch null;
+    }
+
     /// Asks the Rex app to show the session labelled `label` (the "Go to
-    /// Session" action). There is no attach step in Rex: the app is the
+    /// Session" action), on the device that owns git-session's terminal
+    /// (see `actionClient`). It names the session's active window too:
+    /// without one, Rex on iPhone opens an overview of the session's panes
+    /// instead of a tab. There is no attach step in Rex: the app is the
     /// viewer. Prints a hint and returns an error when the app refuses
-    /// (Remote Control off, app not running).
-    pub fn attachOrSwitch(self: Rex, allocator: std.mem.Allocator, io: std.Io, label: []const u8) !void {
+    /// (Remote Control off, app not running). On a refusal, `failure_reason`
+    /// (when given) receives rex's message, owned by the caller.
+    pub fn attachOrSwitch(
+        self: Rex,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        env: *const std.process.Environ.Map,
+        label: []const u8,
+        failure_reason: ?*?[]u8,
+    ) !void {
         const sessions = try self.listSessions(allocator, io);
         defer freeSessions(allocator, sessions);
         const ids = try idsWithLabel(allocator, sessions, label);
@@ -635,13 +749,24 @@ pub const Rex = struct {
         term.print(io, "Showing Rex session '{s}'\n", .{label});
         const id_arg = try std.fmt.allocPrint(allocator, "session_id={s}", .{ids[0]});
         defer allocator.free(id_arg);
-        const argv = try buildSelectSessionArgs(allocator, self.bin, id_arg);
+        const window_id = self.windowToShow(allocator, io, ids[0]);
+        defer if (window_id) |w| allocator.free(w);
+        const window_arg = if (window_id) |w| try std.fmt.allocPrint(allocator, "window_id={s}", .{w}) else null;
+        defer if (window_arg) |w| allocator.free(w);
+        const client = self.actionClient(allocator, io, env);
+        defer if (client) |c| allocator.free(c);
+        const argv = try buildSelectSessionArgs(allocator, self.bin, client, id_arg, window_arg);
         defer allocator.free(argv);
         const r = try self.run(allocator, io, argv);
         defer process.freeExecResult(allocator, r);
         if (!r.exited_ok and r.exit_code != exit_server_unreachable) {
-            term.eprint(io, "Could not switch the Rex app to the session: {s}\n", .{firstLine(r.stderr_data)});
-            term.eprint(io, "Turn on Remote Control in the Rex app's settings, or pick '{s}' in the Rex sidebar.\n", .{label});
+            // Rex's message says which app refused and why, e.g. "Rex for
+            // iOS is not accepting actions. Turn on Remote Control in its
+            // Settings under General."
+            const reason = actionErrorMessage(r.stderr_data);
+            term.eprint(io, "Could not switch the Rex app to the session: {s}\n", .{reason});
+            term.eprint(io, "You can also pick '{s}' in the Rex sidebar.\n", .{label});
+            if (failure_reason) |out| out.* = allocator.dupe(u8, reason) catch null;
             return error.RexCommandFailed;
         }
         try checkResult(io, r, "do session.select");
@@ -667,7 +792,9 @@ pub const Rex = struct {
         if (!is_current) return;
 
         term.print(io, "Switching to next Rex session.\n", .{});
-        const argv = buildNextSessionArgs(allocator, self.bin) catch return;
+        const client = self.actionClient(allocator, io, env);
+        defer if (client) |c| allocator.free(c);
+        const argv = buildNextSessionArgs(allocator, self.bin, client) catch return;
         defer allocator.free(argv);
         self.runIgnoringResult(allocator, io, argv);
     }
@@ -809,6 +936,16 @@ fn checkResult(io: std.Io, r: process.ExecResult, what: []const u8) Error!void {
     return error.RexCommandFailed;
 }
 
+/// Returns rex's error message from a failed command's stderr: the first
+/// non-empty line without rex's "Error: " prefix, or a generic message
+/// when stderr is empty.
+fn actionErrorMessage(stderr: []const u8) []const u8 {
+    const line = firstLine(stderr);
+    if (line.len == 0) return "the Rex app refused the request.";
+    const prefix = "Error: ";
+    return if (std.mem.startsWith(u8, line, prefix)) line[prefix.len..] else line;
+}
+
 /// Returns the first non-empty line of `text`, trimmed.
 fn firstLine(text: []const u8) []const u8 {
     var it = std.mem.splitScalar(u8, text, '\n');
@@ -911,15 +1048,69 @@ test "buildBlockSendTextArgs" {
 }
 
 test "buildSelectSessionArgs performs the Go to Session action" {
-    const args = try buildSelectSessionArgs(testing.allocator, "rex", "session_id=session:abc");
+    const args = try buildSelectSessionArgs(testing.allocator, "rex", null, "session_id=session:abc", null);
     defer testing.allocator.free(args);
     try expectArgv(&.{ "rex", "--autostart=false", "do", "session.select", "session_id=session:abc" }, args);
 }
 
+test "buildSelectSessionArgs targets a client with -C before do and names a window" {
+    const args = try buildSelectSessionArgs(testing.allocator, "rex", "client:phone", "session_id=session:abc", "window_id=window:1");
+    defer testing.allocator.free(args);
+    try expectArgv(&.{ "rex", "--autostart=false", "-C", "client:phone", "do", "session.select", "session_id=session:abc", "window_id=window:1" }, args);
+}
+
+test "buildListWindowsArgs" {
+    const args = try buildListWindowsArgs(testing.allocator, "rex", "session:abc");
+    defer testing.allocator.free(args);
+    try expectArgv(&.{ "rex", "--autostart=false", "window", "ls", "-s", "session:abc", "--json" }, args);
+}
+
+test "parseActiveWindowId prefers the active window, then the first, else null" {
+    const active = (try parseActiveWindowId(testing.allocator,
+        \\{"active_window_id":"window:2","windows":[{"window_id":"window:1","label":"ai"},{"window_id":"window:2"}]}
+    )).?;
+    defer testing.allocator.free(active);
+    try testing.expectEqualStrings("window:2", active);
+
+    const first = (try parseActiveWindowId(testing.allocator, "{\"windows\":[{\"window_id\":\"window:1\"}]}")).?;
+    defer testing.allocator.free(first);
+    try testing.expectEqualStrings("window:1", first);
+
+    try testing.expect((try parseActiveWindowId(testing.allocator, "{\"active_window_id\":\"\",\"windows\":[]}")) == null);
+    try testing.expectError(error.UnexpectedRexOutput, parseActiveWindowId(testing.allocator, "nope"));
+}
+
 test "buildNextSessionArgs" {
-    const args = try buildNextSessionArgs(testing.allocator, "rex");
+    const args = try buildNextSessionArgs(testing.allocator, "rex", null);
     defer testing.allocator.free(args);
     try expectArgv(&.{ "rex", "--autostart=false", "do", "session.next" }, args);
+}
+
+test "buildNextSessionArgs targets a client" {
+    const args = try buildNextSessionArgs(testing.allocator, "rex", "client:phone");
+    defer testing.allocator.free(args);
+    try expectArgv(&.{ "rex", "--autostart=false", "-C", "client:phone", "do", "session.next" }, args);
+}
+
+test "buildInspectBlockArgs" {
+    const args = try buildInspectBlockArgs(testing.allocator, "rex", "block:1");
+    defer testing.allocator.free(args);
+    try expectArgv(&.{ "rex", "--autostart=false", "block", "inspect", "block:1", "--json" }, args);
+}
+
+test "parseBlockOwner reads the owning client" {
+    const json =
+        \\{"session_id":"session:1","block":{"block_id":"block:1","owner":"client:phone"},"api":{}}
+    ;
+    const owner = (try parseBlockOwner(testing.allocator, json)).?;
+    defer testing.allocator.free(owner);
+    try testing.expectEqualStrings("client:phone", owner);
+}
+
+test "parseBlockOwner returns null without an owner" {
+    try testing.expect((try parseBlockOwner(testing.allocator, "{\"block\":{\"block_id\":\"block:1\"}}")) == null);
+    try testing.expect((try parseBlockOwner(testing.allocator, "{\"block\":{\"owner\":\"\"}}")) == null);
+    try testing.expectError(error.UnexpectedRexOutput, parseBlockOwner(testing.allocator, "not json"));
 }
 
 test "parseSessions reads IDs and labels from rex ls --json" {
@@ -1086,6 +1277,103 @@ test "Rex.switchAwayIfCurrent switches only when REX_BLOCK is in the target sess
     const log = try tmp.dir.readFileAlloc(testing.io, "switched", testing.allocator, .limited(64));
     defer testing.allocator.free(log);
     try testing.expectEqualStrings("next\n", log);
+}
+
+test "Rex.attachOrSwitch shows the session on the app that owns REX_BLOCK" {
+    term.setQuiet(true);
+    defer term.setQuiet(false);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    const log_path = try std.fmt.allocPrint(testing.allocator, "{s}/do.log", .{dir_path});
+    defer testing.allocator.free(log_path);
+
+    // Logs the argv after --autostart=false for every `do`. `block inspect`
+    // knows block:mine (owned by the phone) and fails for anything else.
+    const script = try std.fmt.allocPrint(testing.allocator,
+        \\#!/bin/sh
+        \\shift
+        \\case "$*" in
+        \\  ls*) printf '{{"sessions":[{{"session_id":"session:a","label":"app · one"}}]}}\n' ;;
+        \\  "block inspect block:mine --json") printf '{{"block":{{"block_id":"block:mine","owner":"client:phone"}}}}\n' ;;
+        \\  "block inspect"*) exit 3 ;;
+        \\  "window ls -s session:a --json") printf '{{"active_window_id":"window:a2","windows":[{{"window_id":"window:a1"}},{{"window_id":"window:a2"}}]}}\n' ;;
+        \\  do*|-C*) printf '%s\n' "$*" >> "{s}" ;;
+        \\  *) exit 1 ;;
+        \\esac
+        \\
+    , .{log_path});
+    defer testing.allocator.free(script);
+
+    const fake_bin = try writeFakeRex(testing.allocator, &tmp, script);
+    defer testing.allocator.free(fake_bin);
+
+    const r: Rex = .{ .bin = fake_bin };
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+
+    // Outside a Rex terminal: rex picks the app.
+    try r.attachOrSwitch(testing.allocator, testing.io, &env, "app · one", null);
+    // In a terminal owned by the phone: target the phone.
+    try env.put("REX_BLOCK", "block:mine");
+    try r.attachOrSwitch(testing.allocator, testing.io, &env, "app · one", null);
+    // Owner unknown: rex picks the app.
+    try env.put("REX_BLOCK", "block:gone");
+    try r.attachOrSwitch(testing.allocator, testing.io, &env, "app · one", null);
+    // REX_CLIENT set: leave the choice to rex, which honours it.
+    try env.put("REX_BLOCK", "block:mine");
+    try env.put("REX_CLIENT", "studio");
+    try r.attachOrSwitch(testing.allocator, testing.io, &env, "app · one", null);
+
+    const log = try tmp.dir.readFileAlloc(testing.io, "do.log", testing.allocator, .limited(1024));
+    defer testing.allocator.free(log);
+    try testing.expectEqualStrings(
+        "do session.select session_id=session:a window_id=window:a2\n" ++
+            "-C client:phone do session.select session_id=session:a window_id=window:a2\n" ++
+            "do session.select session_id=session:a window_id=window:a2\n" ++
+            "do session.select session_id=session:a window_id=window:a2\n",
+        log,
+    );
+}
+
+test "Rex.attachOrSwitch reports rex's message when the app refuses" {
+    term.setQuiet(true);
+    defer term.setQuiet(false);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const script =
+        \\#!/bin/sh
+        \\shift
+        \\case "$*" in
+        \\  ls*) printf '{"sessions":[{"session_id":"session:a","label":"app · one"}]}\n' ;;
+        \\  do*) printf 'Error: Rex for iOS is not accepting actions. Turn on Remote Control in its Settings under General.\n' >&2; exit 1 ;;
+        \\  *) exit 1 ;;
+        \\esac
+        \\
+    ;
+    const fake_bin = try writeFakeRex(testing.allocator, &tmp, script);
+    defer testing.allocator.free(fake_bin);
+
+    const r: Rex = .{ .bin = fake_bin };
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+
+    var reason: ?[]u8 = null;
+    defer if (reason) |m| testing.allocator.free(m);
+    try testing.expectError(error.RexCommandFailed, r.attachOrSwitch(testing.allocator, testing.io, &env, "app · one", &reason));
+    try testing.expectEqualStrings("Rex for iOS is not accepting actions. Turn on Remote Control in its Settings under General.", reason.?);
+}
+
+test "actionErrorMessage strips rex's Error prefix and falls back when empty" {
+    try testing.expectEqualStrings("not accepting actions.", actionErrorMessage("\nError: not accepting actions.\nmore\n"));
+    try testing.expectEqualStrings("plain line", actionErrorMessage("plain line\n"));
+    try testing.expectEqualStrings("the Rex app refused the request.", actionErrorMessage(""));
 }
 
 test "parseCreatedSession reads the session and first window IDs" {

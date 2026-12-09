@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- With Rex, "Show session in Rex?" (and the switch to the next session before removing the current one) now acts on the Rex app you are typing in. When several apps are connected, such as the Mac app and Rex on a phone, git-session targets the app that owns its terminal (`rex -C <owner>`). Before, rex refused to choose between the apps, and git-session wrongly told you to turn on Remote Control. `REX_CLIENT`, when set, still takes precedence.
+- With Rex, when the app refuses to show a session, git-session now shows Rex's own reason, in the TUI as well as on the command line, for example "Rex for iOS is not accepting actions. Turn on Remote Control in its Settings under General." Before, the TUI always showed a generic Remote Control hint.
+- With Rex, showing a session now opens its active tab (the first tab of a new session). Before, Rex on iPhone opened a zoomed-out overview of the session's panes, so you had to pick one.
+
 ## [1.3.1] - 2026-11-24
 
 ### Fixed

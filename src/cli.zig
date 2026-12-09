@@ -1354,8 +1354,8 @@ fn offerAttach(allocator: std.mem.Allocator, io: std.Io, env: *const std.process
             var buf: [8]u8 = undefined;
             const input = term.readLine(io, &buf) catch "";
             if (input.len == 0 or input[0] == 'y' or input[0] == 'Y') {
-                // Failures print their own hint (e.g. Remote Control off).
-                multiplexer.attachOrSwitch(allocator, io, env, tmux_name) catch {};
+                // Failures print rex's message and a hint.
+                multiplexer.attachOrSwitch(allocator, io, env, tmux_name, null) catch {};
             } else {
                 term.print(io, "Session '{s}' is in the Rex sidebar.\n", .{tmux_name});
             }

@@ -143,6 +143,7 @@ pub const TuiApp = struct {
     status_message: []const u8 = "",
     status_is_error: bool = false,
     quit_on_dismiss: bool = false, // when true, dismissing the message quits the app
+    show_error_message: ?[]u8 = null, // owned text behind status_message when showing in Rex failed
 
     // Pending tmux session name for "attach?" prompt
     pending_tmux_name: ?[]u8 = null,
@@ -269,6 +270,7 @@ pub const TuiApp = struct {
         }
         if (self.worker_thread) |t| t.join();
         if (self.worker_error) |e| self.allocator.free(e);
+        if (self.show_error_message) |m| self.allocator.free(m);
         self.freeWorkerSnapshots();
         if (self.worker_progress) |p| {
             p.deinit();
@@ -439,6 +441,26 @@ pub const TuiApp = struct {
         self.quit_on_dismiss = false;
     }
 
+    /// Fallback shown when the Rex app refused to show a session and rex
+    /// gave no reason, or the reason could not be copied.
+    const show_error_fallback = "Could not show the session in Rex. Check that Remote Control is on in the Rex app you are using, or pick the session in the Rex sidebar.";
+
+    /// Returns the message shown when the Rex app refused to show a
+    /// session: rex's own `reason` (which names the app and the fix) when
+    /// known. The text stays valid until the next call or `deinit`.
+    fn showErrorMessage(self: *TuiApp, reason: ?[]const u8) []const u8 {
+        if (self.show_error_message) |m| self.allocator.free(m);
+        self.show_error_message = null;
+        const r = reason orelse return show_error_fallback;
+        const ends_sentence = r.len > 0 and std.mem.indexOfScalar(u8, ".!?", r[r.len - 1]) != null;
+        self.show_error_message = std.fmt.allocPrint(
+            self.allocator,
+            "Could not show the session in Rex: {s}{s} You can also pick the session in the Rex sidebar.",
+            .{ r, if (ends_sentence) "" else "." },
+        ) catch return show_error_fallback;
+        return self.show_error_message.?;
+    }
+
     /// Milliseconds between spinner animation frames (12 fps).
     const tick_interval: u32 = std.time.ms_per_s / 12;
 
@@ -588,12 +610,14 @@ pub const TuiApp = struct {
                         if (key.matches('y', .{}) or key.matches(vaxis.Key.enter, .{})) {
                             // Attach to tmux session (or show it in the Rex app), then quit
                             if (self.pending_tmux_name) |tmux_name| {
-                                self.multiplexer.attachOrSwitch(self.allocator, self.io, self.env, tmux_name) catch {
+                                var reason: ?[]u8 = null;
+                                defer if (reason) |r| self.allocator.free(r);
+                                self.multiplexer.attachOrSwitch(self.allocator, self.io, self.env, tmux_name, &reason) catch {
                                     // tmux attach errors were always ignored. Rex's
                                     // printed hint is muted while the TUI runs, so
                                     // surface it as a message instead.
                                     if (self.multiplexer == .rex) {
-                                        self.setMessage("Could not show the session in Rex. Turn on Remote Control in the Rex app's settings, or pick the session in the Rex sidebar.", true);
+                                        self.setMessage(self.showErrorMessage(reason), true);
                                         self.quit_on_dismiss = true;
                                         self.screen = .message;
                                         return ctx.consumeAndRedraw();
