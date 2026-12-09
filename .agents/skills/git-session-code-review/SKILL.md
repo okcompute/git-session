@@ -179,6 +179,13 @@ the user's real ones:
 - **Rex:** a throwaway `HOME` moves rex's socket path (rex then reports no
   server), so point `REX_RUNTIME_DIR` at the real runtime directory
   (`~/Library/Application Support/rex` on macOS).
+- **Rex client actions** (`rex do session.select`, `session.next`) change
+  what the user's real Rex app shows and need Remote Control on that device;
+  with several apps connected, rex also needs `-C <client>`. Probe a device
+  with the harmless `rex -C <client> do session.refresh` first.
+- **Rex binary:** use `rex` from `PATH`. On macOS, file names are
+  case-insensitive, so running `rex` from `/Applications/Rex.app/Contents/MacOS/`
+  launches a second copy of the Rex app (`Rex`).
 - **Names:** use a unique repository and session name (e.g. `gstest-<pid>`);
   `remove` kills sessions by name in both tmux and Rex.
 
