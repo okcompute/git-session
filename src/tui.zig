@@ -445,12 +445,18 @@ pub const TuiApp = struct {
     /// gave no reason, or the reason could not be copied.
     const show_error_fallback = "Could not show the session in Rex. Check that Remote Control is on in the Rex app you are using, or pick the session in the Rex sidebar.";
 
-    /// Returns the message shown when the Rex app refused to show a
-    /// session: rex's own `reason` (which names the app and the fix) when
+    /// Returns the message shown when showing a session in Rex failed with
+    /// `err`: a dedicated message when the server is down or the session is
+    /// gone, else rex's own `reason` (which names the app and the fix) when
     /// known. The text stays valid until the next call or `deinit`.
-    fn showErrorMessage(self: *TuiApp, reason: ?[]const u8) []const u8 {
+    fn showErrorMessage(self: *TuiApp, err: anyerror, reason: ?[]const u8) []const u8 {
         if (self.show_error_message) |m| self.allocator.free(m);
         self.show_error_message = null;
+        switch (err) {
+            error.RexServerNotRunning => return "Could not show the session in Rex: the Rex server is not running. Open the Rex app and try again.",
+            error.RexSessionNotFound => return "Could not show the session in Rex: the session was not found.",
+            else => {},
+        }
         const r = reason orelse return show_error_fallback;
         const ends_sentence = r.len > 0 and std.mem.indexOfScalar(u8, ".!?", r[r.len - 1]) != null;
         self.show_error_message = std.fmt.allocPrint(
@@ -612,12 +618,12 @@ pub const TuiApp = struct {
                             if (self.pending_tmux_name) |tmux_name| {
                                 var reason: ?[]u8 = null;
                                 defer if (reason) |r| self.allocator.free(r);
-                                self.multiplexer.attachOrSwitch(self.allocator, self.io, self.env, tmux_name, &reason) catch {
+                                self.multiplexer.attachOrSwitch(self.allocator, self.io, self.env, tmux_name, &reason) catch |err| {
                                     // tmux attach errors were always ignored. Rex's
                                     // printed hint is muted while the TUI runs, so
                                     // surface it as a message instead.
                                     if (self.multiplexer == .rex) {
-                                        self.setMessage(self.showErrorMessage(reason), true);
+                                        self.setMessage(self.showErrorMessage(err, reason), true);
                                         self.quit_on_dismiss = true;
                                         self.screen = .message;
                                         return ctx.consumeAndRedraw();
